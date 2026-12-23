@@ -8,6 +8,7 @@ import (
 	"io"
 	"log"
 	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -23,7 +24,7 @@ import (
 
 // AppVersion reports the version compiled into the running gateway process.
 // Official builds inject VERSION via -ldflags; tests use the matching default.
-var AppVersion = "2.0.0"
+var AppVersion = "2.1.0"
 
 type sseSession struct {
 	id     string
@@ -31,32 +32,61 @@ type sseSession struct {
 }
 
 type Server struct {
-	registry     *mcp.Registry
-	supervisor   *process.Supervisor
-	hub          *MultiplexHub
-	worker       *WorkerMonitor
-	authMgr      *auth.Authenticator
-	sessions     map[string]*sseSession
-	tunnelCmd    *exec.Cmd
-	tunnelState  string
-	tunnelError  string
-	connectedAt  time.Time
-	tunnelCmd2   *exec.Cmd
-	tunnelState2 string
-	tunnelError2 string
-	connectedAt2 time.Time
-	mu           sync.RWMutex
+	registry          *mcp.Registry
+	supervisor        *process.Supervisor
+	hub               *MultiplexHub
+	worker            *WorkerMonitor
+	authMgr           *auth.Authenticator
+	oauthServer       *OAuthServer
+	sessions          map[string]*sseSession
+	mcpSessions       map[string]*streamableSession
+	listenAddr        string
+	allowedHosts      []string
+	allowedOrigins    []string
+	tunnelCmd         *exec.Cmd
+	tunnelState       string
+	tunnelError       string
+	connectedAt       time.Time
+	tunnelCmd2        *exec.Cmd
+	tunnelState2      string
+	tunnelError2      string
+	connectedAt2      time.Time
+	publicTunnelCmd   *exec.Cmd
+	publicTunnelState string
+	publicTunnelMode  string
+	publicTunnelURL   string
+	publicTunnelError string
+	publicTunnelAt    time.Time
+	mu                sync.RWMutex
 }
 
 func NewServer(registry *mcp.Registry, supervisor *process.Supervisor, hub *MultiplexHub, authMgr *auth.Authenticator) *Server {
+	var allowedHosts []string
+	for _, raw := range strings.Split(os.Getenv("A2M_ALLOWED_HOSTS"), ",") {
+		if h := strings.ToLower(strings.TrimSpace(raw)); h != "" {
+			allowedHosts = append(allowedHosts, h)
+		}
+	}
+	var allowedOrigins []string
+	for _, raw := range strings.Split(os.Getenv("A2M_ALLOWED_ORIGINS"), ",") {
+		if o := strings.ToLower(strings.TrimRight(strings.TrimSpace(raw), "/")); o != "" {
+			allowedOrigins = append(allowedOrigins, o)
+		}
+	}
+
 	s := &Server{
-		registry:     registry,
-		supervisor:   supervisor,
-		hub:          hub,
-		authMgr:      authMgr,
-		sessions:     make(map[string]*sseSession),
-		tunnelState:  "Disconnected",
-		tunnelState2: "Disconnected",
+		registry:          registry,
+		supervisor:        supervisor,
+		hub:               hub,
+		authMgr:           authMgr,
+		oauthServer:       NewOAuthServer("", ""),
+		sessions:          make(map[string]*sseSession),
+		mcpSessions:       make(map[string]*streamableSession),
+		allowedHosts:      allowedHosts,
+		allowedOrigins:    allowedOrigins,
+		tunnelState:       "Disconnected",
+		tunnelState2:      "Disconnected",
+		publicTunnelState: "Disconnected",
 	}
 
 	s.attachApprovalBroadcaster()
@@ -129,7 +159,64 @@ func isTrustedHost(host string) bool {
 	return lower == "localhost" || lower == "127.0.0.1" || lower == "::1" || lower == "[::1]" || strings.HasSuffix(lower, ".openai.com") || lower == "openai.com"
 }
 
+func matchHostPattern(host, pattern string) bool {
+	if strings.HasPrefix(pattern, "*.") {
+		suffix := pattern[1:]
+		return strings.HasSuffix(host, suffix) && len(host) > len(suffix)
+	}
+	return host == pattern
+}
+
+func (s *Server) isAllowedHost(host string) bool {
+	if isTrustedHost(host) {
+		return true
+	}
+	lower := strings.ToLower(stripHostPort(host))
+	if lower == "" {
+		return false
+	}
+	if pub := s.PublicURL(); pub != "" {
+		if parsed, err := url.Parse(pub); err == nil && strings.EqualFold(parsed.Hostname(), lower) {
+			return true
+		}
+	}
+	for _, pattern := range s.allowedHosts {
+		if matchHostPattern(lower, pattern) {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *Server) isAllowedOrigin(origin string) bool {
+	if isTrustedOrigin(origin) {
+		return true
+	}
+	lower := strings.ToLower(strings.TrimRight(strings.TrimSpace(origin), "/"))
+	switch lower {
+	case "https://gemini.google.com", "https://claude.ai", "https://chatgpt.com", "https://chat.openai.com":
+		return true
+	}
+	if pub := strings.ToLower(strings.TrimRight(s.PublicURL(), "/")); pub != "" && lower == pub {
+		return true
+	}
+	for _, allowed := range s.allowedOrigins {
+		if lower == allowed {
+			return true
+		}
+	}
+	return false
+}
+
 func (s *Server) securityMiddleware(next http.HandlerFunc, allowMethods ...string) http.HandlerFunc {
+	return s.wrapSecurity(next, false, allowMethods...)
+}
+
+func (s *Server) publicSecurityMiddleware(next http.HandlerFunc, allowMethods ...string) http.HandlerFunc {
+	return s.wrapSecurity(next, true, allowMethods...)
+}
+
+func (s *Server) wrapSecurity(next http.HandlerFunc, allowPublicHost bool, allowMethods ...string) http.HandlerFunc {
 	methodMap := make(map[string]bool)
 	for _, m := range allowMethods {
 		methodMap[m] = true
@@ -137,22 +224,34 @@ func (s *Server) securityMiddleware(next http.HandlerFunc, allowMethods ...strin
 	methodMap[http.MethodOptions] = true
 
 	return func(w http.ResponseWriter, r *http.Request) {
-		// 1. Host Validation (DNS rebinding defense)
-		if !isTrustedHost(r.Host) {
-			http.Error(w, "Forbidden: Untrusted Host header", http.StatusForbidden)
-			return
+		// 1. Host Validation (DNS rebinding & public-surface isolation defense)
+		if allowPublicHost {
+			if !s.isAllowedHost(r.Host) {
+				http.Error(w, "Forbidden: Untrusted Host header", http.StatusForbidden)
+				return
+			}
+		} else {
+			if !isTrustedHost(r.Host) || strings.TrimSpace(r.Header.Get("CF-Connecting-IP")) != "" {
+				http.Error(w, "Forbidden: Local-only endpoint", http.StatusForbidden)
+				return
+			}
 		}
 
 		// 2. Origin & CORS Defense
 		origin := r.Header.Get("Origin")
 		if origin != "" {
-			if !isTrustedOrigin(origin) {
+			originOK := isTrustedOrigin(origin)
+			if allowPublicHost {
+				originOK = s.isAllowedOrigin(origin)
+			}
+			if !originOK {
 				http.Error(w, "Forbidden: Untrusted Origin", http.StatusForbidden)
 				return
 			}
 			w.Header().Set("Access-Control-Allow-Origin", origin)
 			w.Header().Set("Access-Control-Allow-Methods", strings.Join(allowMethods, ", "))
-			w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization, X-Auth-Token, X-Session-ID")
+			w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization, X-Auth-Token, X-Session-ID, Mcp-Session-Id, MCP-Protocol-Version, Last-Event-ID")
+			w.Header().Set("Access-Control-Expose-Headers", "Mcp-Session-Id, MCP-Protocol-Version, WWW-Authenticate")
 			w.Header().Set("Access-Control-Allow-Credentials", "true")
 		}
 
@@ -194,6 +293,10 @@ func (s *Server) requireAuthMiddleware(next http.HandlerFunc, allowMethods ...st
 }
 
 func (s *Server) Start(addr string) error {
+	s.mu.Lock()
+	s.listenAddr = addr
+	s.mu.Unlock()
+
 	// The MCP stdio worker is a separate process with its own supervisor.
 	// Observe its existing local control socket without touching the live tunnel.
 	if s.worker == nil {
@@ -203,6 +306,14 @@ func (s *Server) Start(addr string) error {
 	defer s.worker.Close()
 	mux := http.NewServeMux()
 
+	mux.HandleFunc("/mcp", s.publicSecurityMiddleware(s.handleMCP, http.MethodPost, http.MethodGet, http.MethodDelete))
+	mux.HandleFunc("/.well-known/oauth-protected-resource", s.publicSecurityMiddleware(s.handleOAuthProtectedResource, http.MethodGet))
+	mux.HandleFunc("/.well-known/oauth-protected-resource/mcp", s.publicSecurityMiddleware(s.handleOAuthProtectedResource, http.MethodGet))
+	mux.HandleFunc("/.well-known/oauth-authorization-server", s.publicSecurityMiddleware(s.handleOAuthAuthorizationServer, http.MethodGet))
+	mux.HandleFunc("/.well-known/openid-configuration", s.publicSecurityMiddleware(s.handleOAuthAuthorizationServer, http.MethodGet))
+	mux.HandleFunc("/oauth/register", s.publicSecurityMiddleware(s.handleOAuthRegister, http.MethodPost))
+	mux.HandleFunc("/oauth/authorize", s.publicSecurityMiddleware(s.handleOAuthAuthorize, http.MethodGet, http.MethodPost))
+	mux.HandleFunc("/oauth/token", s.publicSecurityMiddleware(s.handleOAuthToken, http.MethodPost))
 	mux.HandleFunc("/sse", s.securityMiddleware(s.handleSSE, http.MethodGet))
 	mux.HandleFunc("/message", s.securityMiddleware(s.handleMessage, http.MethodPost))
 	mux.HandleFunc("/api/stream", s.securityMiddleware(s.handleWebLogStream, http.MethodGet))
@@ -214,6 +325,9 @@ func (s *Server) Start(addr string) error {
 	mux.HandleFunc("/api/tunnel-activity", s.securityMiddleware(s.handleTunnelActivity, http.MethodGet))
 	mux.HandleFunc("/api/connect", s.requireAuthMiddleware(s.handleConnect, http.MethodPost))
 	mux.HandleFunc("/api/disconnect", s.requireAuthMiddleware(s.handleDisconnect, http.MethodPost))
+	mux.HandleFunc("/api/public-tunnel/connect", s.requireAuthMiddleware(s.handlePublicTunnelConnect, http.MethodPost))
+	mux.HandleFunc("/api/public-tunnel/disconnect", s.requireAuthMiddleware(s.handlePublicTunnelDisconnect, http.MethodPost))
+	mux.HandleFunc("/api/public-tunnel/setup-domain", s.requireAuthMiddleware(s.handlePublicTunnelSetupDomain, http.MethodPost, http.MethodDelete))
 	mux.HandleFunc("/api/credentials/tunnel", s.requireAuthMiddleware(s.handleTunnelCredential, http.MethodGet, http.MethodPost, http.MethodDelete))
 	mux.HandleFunc("/api/diagnostics", s.securityMiddleware(s.handleDiagnostics, http.MethodGet))
 	mux.HandleFunc("/api/stdin", s.requireAuthMiddleware(s.handleStdin, http.MethodPost))
@@ -224,8 +338,9 @@ func (s *Server) Start(addr string) error {
 	mux.HandleFunc("/app.js", s.securityMiddleware(s.handleUIScript, http.MethodGet))
 	mux.HandleFunc("/", s.securityMiddleware(s.handleDashboard, http.MethodGet))
 
-	fmt.Printf("\033[1;32m[A2M]\033[0m Multi-party HTTP & SSE server listening on http://%s\n", addr)
-	fmt.Printf("  • MCP SSE Endpoint:     http://%s/sse\n", addr)
+	fmt.Printf("\033[1;32m[A2M]\033[0m Multi-party HTTP & MCP server listening on http://%s\n", addr)
+	fmt.Printf("  • MCP Streamable HTTP:  http://%s/mcp\n", addr)
+	fmt.Printf("  • MCP Legacy SSE:       http://%s/sse\n", addr)
 	fmt.Printf("  • Web Live Dashboard:   http://%s/\n", addr)
 
 	return http.ListenAndServe(addr, mux)
@@ -320,70 +435,10 @@ func (s *Server) handleMessage(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	var resp mcp.Response
-	switch req.Method {
-	case "initialize":
-		resp = mcp.Response{
-			JsonRpc: "2.0",
-			ID:      req.ID,
-			Result: mcp.InitializeResult{
-				ProtocolVersion: "2024-11-05",
-				Capabilities: map[string]interface{}{
-					"tools": map[string]interface{}{},
-				},
-				ServerInfo: mcp.ServerInfo{
-					Name:    "io.github.a2m/a2m-mcp",
-					Version: AppVersion,
-				},
-				Instructions: "A2M (Agent to Machine) Multi-Party Server provides terminal execution, fast search, surgical file editing, and curated capability drivers (including ui_21st for 21st.dev UI discovery/generation/CLI, capabilities_list, and skills_find) under user control.",
-			},
-		}
-
-	case "notifications/initialized":
+	resp, hasResp := s.dispatchMCPRequest(sessionID, req, "2024-11-05")
+	if !hasResp {
 		w.WriteHeader(http.StatusAccepted)
 		return
-
-	case "tools/list":
-		resp = mcp.Response{
-			JsonRpc: "2.0",
-			ID:      req.ID,
-			Result: map[string]interface{}{
-				"tools": s.registry.ListTools(),
-			},
-		}
-
-	case "tools/call":
-		var params struct {
-			Name      string          `json:"name"`
-			Arguments json.RawMessage `json:"arguments"`
-		}
-		if err := json.Unmarshal(req.Params, &params); err != nil {
-			resp = mcp.Response{
-				JsonRpc: "2.0",
-				ID:      req.ID,
-				Error: &mcp.ErrorObject{
-					Code:    -32602,
-					Message: fmt.Sprintf("Invalid params: %v", err),
-				},
-			}
-		} else {
-			result := s.registry.DispatchWithSession(sessionID, params.Name, params.Arguments)
-			resp = mcp.Response{
-				JsonRpc: "2.0",
-				ID:      req.ID,
-				Result:  result,
-			}
-		}
-
-	default:
-		resp = mcp.Response{
-			JsonRpc: "2.0",
-			ID:      req.ID,
-			Error: &mcp.ErrorObject{
-				Code:    -32601,
-				Message: fmt.Sprintf("Method not found: %s", req.Method),
-			},
-		}
 	}
 
 	if exists && sess != nil {
@@ -590,6 +645,7 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 		"tunnelId":          primaryObs.TunnelID,
 		"connectedDuration": primaryObs.Uptime,
 		"tunnel":            primaryObs,
+		"publicTunnel":      s.publicTunnelSnapshot(),
 		"tunnels": map[string]interface{}{
 			"1": map[string]interface{}{
 				"id":            1,

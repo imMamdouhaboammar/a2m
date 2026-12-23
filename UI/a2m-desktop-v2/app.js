@@ -74,7 +74,8 @@
 
   async function api(path, options = {}) {
     const controller = new AbortController();
-    const timeout = setTimeout(() => controller.abort(), options.method === "POST" ? 12000 : 5500);
+    const timeoutMs = Number(options.timeoutMs) || (options.method === "POST" ? 12000 : 5500);
+    const timeout = setTimeout(() => controller.abort(), timeoutMs);
     try {
       const response = await fetch(path, {
         ...options,
@@ -159,6 +160,7 @@
 
     renderTunnelSlot(1);
     renderTunnelSlot(2);
+    renderPublicMCPTunnel(data, available);
 
     const calls = data?.tunnel?.mcpToolCalls;
     const callsEl = $("#tunnel-calls-count");
@@ -201,6 +203,125 @@
     setService("service-gateway", available ? "running" : "unavailable");
     setService("service-fs", data?.sidecars?.fsEngine || "Unknown");
     setService("service-docs", data?.sidecars?.docService || "Unknown");
+  }
+
+  function renderPublicMCPTunnel(data, available) {
+    const pub = data?.publicTunnel || {};
+    const rawState = String(pub.state || "Disconnected");
+    const lower = rawState.toLowerCase();
+    const pending = state.pendingPublicTunnel;
+    const isConnected = lower === "connected";
+    const isConnecting = pending === "connect" || lower === "connecting";
+    const isDisconnecting = pending === "disconnect";
+
+    const card = $("#slot-public-mcp");
+    const dot = $("#public-mcp-dot");
+    const statusText = $("#public-mcp-status-text");
+    const btn = $("#public-mcp-button");
+    const duration = $("#public-mcp-duration");
+    const details = $("#public-mcp-details");
+    const urlEl = $("#public-mcp-url");
+    const codeEl = $("#public-mcp-code");
+
+    if (card) card.classList.toggle("is-connected", isConnected);
+    if (dot) dot.className = `indicator status-indicator ${isConnected ? "connected" : isConnecting ? "connecting" : "disconnected"}`;
+    if (statusText) {
+      statusText.textContent = !available ? "Offline" : isDisconnecting ? "Stopping…" : isConnecting ? "Starting…" : isConnected ? "Connected (HTTPS)" : pub.cloudflaredInstalled === false ? "cloudflared missing" : "Disconnected";
+    }
+    if (btn) {
+      btn.textContent = !available ? "Offline" : isDisconnecting ? "Stopping…" : isConnecting ? "Starting…" : isConnected ? "Disconnect" : "Start Public MCP";
+      btn.className = `button ${isConnected ? "button-danger" : "button-primary"}`;
+      btn.disabled = !available || isConnecting || isDisconnecting || pub.cloudflaredInstalled === false;
+    }
+    if (duration) duration.textContent = isConnected ? durationString(pub.uptimeSeconds) : "--:--:--";
+    if (details) details.hidden = !isConnected && !pub.mcpUrl;
+    if (urlEl) {
+      urlEl.textContent = pub.mcpUrl || "—";
+      urlEl.title = pub.mcpUrl || "";
+    }
+    if (codeEl) {
+      codeEl.textContent = pub.pairingCode || "—";
+    }
+    const domainSummary = $("#public-domain-summary");
+    const domainInput = $("#public-domain-input");
+    const domainClearBtn = $("#public-domain-clear-btn");
+    const configuredHost = String(pub.configuredHostname || "");
+    if (domainSummary) {
+      domainSummary.textContent = configuredHost ? `Permanent domain: ${configuredHost}` : "Permanent custom domain (optional)";
+    }
+    if (domainInput && !domainInput.matches(":focus") && configuredHost && !domainInput.value) {
+      domainInput.value = configuredHost;
+    }
+    if (domainClearBtn) {
+      domainClearBtn.hidden = !configuredHost;
+    }
+  }
+
+  async function onSetupPermanentDomain() {
+    const input = $("#public-domain-input");
+    const hostname = (input?.value || "").trim();
+    if (!hostname) {
+      showToast("Enter your domain first (e.g. a2m.yourdomain.com).");
+      return;
+    }
+    const saveBtn = $("#public-domain-save-btn");
+    if (saveBtn) { saveBtn.disabled = true; saveBtn.textContent = "Setting up…"; }
+    showToast("Setting up permanent domain (browser may open for Cloudflare login)…");
+    try {
+      const res = await api("/api/public-tunnel/setup-domain", {
+        method: "POST",
+        timeoutMs: 120000,
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ hostname })
+      });
+      showToast(`Permanent MCP ready: ${res.mcpUrl || hostname}`);
+    } catch (err) {
+      showToast(`Domain setup failed: ${err.message}`);
+    } finally {
+      if (saveBtn) { saveBtn.disabled = false; saveBtn.textContent = "Auto-Setup"; }
+      await refreshStatus();
+    }
+  }
+
+  async function onClearPermanentDomain() {
+    try {
+      await api("/api/public-tunnel/setup-domain", { method: "DELETE" });
+      const input = $("#public-domain-input");
+      if (input) input.value = "";
+      showToast("Permanent domain cleared. Using Quick Tunnel.");
+    } catch (err) {
+      showToast(`Reset failed: ${err.message}`);
+    } finally {
+      await refreshStatus();
+    }
+  }
+
+  async function onPublicMCPButton() {
+    const pub = state.status?.publicTunnel || {};
+    const isConnected = String(pub.state || "").toLowerCase() === "connected";
+    state.pendingPublicTunnel = isConnected ? "disconnect" : "connect";
+    renderConnection();
+    try {
+      const endpoint = isConnected ? "/api/public-tunnel/disconnect" : "/api/public-tunnel/connect";
+      const res = await api(endpoint, { method: "POST", timeoutMs: 25000 });
+      if (res.mcpUrl) showToast(`Public MCP ready: ${res.mcpUrl}`);
+      else showToast(isConnected ? "Public MCP tunnel stopped." : "Starting Cloudflare tunnel…");
+    } catch (err) {
+      showToast(`Public MCP error: ${err.message}`);
+    } finally {
+      state.pendingPublicTunnel = null;
+      await refreshStatus();
+    }
+  }
+
+  async function copyTextToClipboard(text, label) {
+    if (!text || text === "—") return;
+    try {
+      await navigator.clipboard.writeText(text);
+      showToast(`${label} copied.`);
+    } catch {
+      showToast(`Unable to copy ${label}.`);
+    }
   }
 
   async function refreshCapabilities() {
@@ -726,6 +847,11 @@
     });
     $("#tunnel-1-button")?.addEventListener("click", () => onTunnelButton(1));
     $("#tunnel-2-button")?.addEventListener("click", () => onTunnelButton(2));
+    $("#public-mcp-button")?.addEventListener("click", () => { void onPublicMCPButton(); });
+    $("#copy-mcp-url-btn")?.addEventListener("click", () => { void copyTextToClipboard($("#public-mcp-url")?.textContent || "", "MCP URL"); });
+    $("#copy-pairing-code-btn")?.addEventListener("click", () => { void copyTextToClipboard($("#public-mcp-code")?.textContent || "", "Pairing Code"); });
+    $("#public-domain-save-btn")?.addEventListener("click", () => { void onSetupPermanentDomain(); });
+    $("#public-domain-clear-btn")?.addEventListener("click", () => { void onClearPermanentDomain(); });
     $("#capability-refresh").addEventListener("click", () => { void refreshCapabilities(); });
     // Credential setup buttons (present only when credential-setup-panel is in DOM)
     document.getElementById("cred-save-btn")?.addEventListener("click", () => { void saveCredential(); });

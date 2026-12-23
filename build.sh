@@ -68,7 +68,7 @@ fi
 
 if [ $# -gt 0 ]; then
     case "$1" in
-        ps|sessions|watch|logs|attach|kill|status|connect|disconnect|server)
+        ps|sessions|watch|logs|attach|kill|status|connect|disconnect|server|setup-domain)
             exec "${GATEWAY_BIN}" "$@"
             ;;
     esac
