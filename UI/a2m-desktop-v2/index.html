@@ -75,7 +75,7 @@
             <section class="panel connection-panel" aria-labelledby="connection-heading">
               <div class="panel-topline">
                 <h2 id="connection-heading">AI Tunnels &amp; Access</h2>
-                <span class="micro-label" id="connection-device-meta">2 SLOTS CONFIGURED</span>
+                <span class="micro-label" id="connection-device-meta">3 SLOTS CONFIGURED</span>
               </div>
 
               <div class="tunnel-slots-group">
@@ -125,6 +125,50 @@
                     <span class="inline-separator">·</span>
                     <span class="mono" id="tunnel-2-id" title="Tunnel ID">tunnel_6ae6…</span>
                   </div>
+                </div>
+
+                <!-- Universal Public MCP (Gemini Web / Claude / ChatGPT Connectors) -->
+                <div class="tunnel-slot-row" id="slot-public-mcp">
+                  <div class="tunnel-slot-header">
+                    <div class="tunnel-slot-identity">
+                      <span class="indicator status-indicator" id="public-mcp-dot"></span>
+                      <div>
+                        <div class="tunnel-name-row">
+                          <strong class="tunnel-name">Universal MCP (Gemini / Claude)</strong>
+                          <span class="port-badge">/mcp</span>
+                        </div>
+                        <span class="tunnel-profile-label" id="public-mcp-mode-label">Cloudflare HTTPS · OAuth 2.1</span>
+                      </div>
+                    </div>
+                    <button class="button button-primary" type="button" id="public-mcp-button" disabled>Checking…</button>
+                  </div>
+                  <div class="tunnel-slot-meta">
+                    <span id="public-mcp-status-text">Disconnected</span>
+                    <span class="inline-separator">·</span>
+                    <span class="mono" id="public-mcp-duration">--:--:--</span>
+                  </div>
+                  <div class="public-mcp-details" id="public-mcp-details" hidden>
+                    <div class="public-mcp-row">
+                      <span class="public-mcp-key">MCP URL</span>
+                      <code class="mono public-mcp-val" id="public-mcp-url">—</code>
+                      <button type="button" class="copy-chip" id="copy-mcp-url-btn">Copy</button>
+                    </div>
+                    <div class="public-mcp-row">
+                      <span class="public-mcp-key">Pairing Code</span>
+                      <code class="mono public-mcp-val" id="public-mcp-code">—</code>
+                      <button type="button" class="copy-chip" id="copy-pairing-code-btn">Copy</button>
+                    </div>
+                    <p class="public-mcp-hint">Gemini Web: Settings → Connected Apps → Add custom app → paste MCP URL.</p>
+                  </div>
+                  <details class="public-domain-setup" id="public-domain-setup">
+                    <summary id="public-domain-summary">Permanent custom domain (optional)</summary>
+                    <div class="public-domain-form">
+                      <input type="text" id="public-domain-input" class="public-domain-input" placeholder="a2m.yourdomain.com" autocomplete="off" spellcheck="false">
+                      <button type="button" class="copy-chip" id="public-domain-save-btn">Auto-Setup</button>
+                      <button type="button" class="copy-chip" id="public-domain-clear-btn" hidden>Reset</button>
+                    </div>
+                    <p class="public-mcp-hint">Opens Cloudflare login once, creates the tunnel and DNS record automatically.</p>
+                  </details>
                 </div>
               </div>
             </section>

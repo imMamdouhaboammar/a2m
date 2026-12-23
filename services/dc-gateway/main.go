@@ -97,6 +97,22 @@ func main() {
 			}
 			return
 
+		case "setup-domain":
+			if len(os.Args) < 3 {
+				fmt.Fprintf(os.Stderr, "Usage: a2m setup-domain <hostname>  (e.g. a2m setup-domain a2m.yourdomain.com)\n")
+				os.Exit(1)
+			}
+			cfg, err := multiplex.SetupPermanentDomain(os.Args[2], getGatewayServerURL())
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "Error: %v\n", err)
+				os.Exit(1)
+			}
+			fmt.Printf("Permanent Cloudflare Tunnel configured!\n")
+			fmt.Printf("  • Hostname:  %s\n", cfg.Hostname)
+			fmt.Printf("  • MCP URL:   %s/mcp\n", cfg.PublicURL)
+			fmt.Printf("  • Next step: Start A2M and click 'Start Public MCP' (auto-connects to %s)\n", cfg.Hostname)
+			return
+
 		case "sessions", "ps":
 			sessionSock := getSessionSocketPath()
 			if err := multiplex.RunPs(sessionSock); err != nil {

@@ -204,6 +204,20 @@ func (a *Authenticator) RemoveSession(sessionID string) {
 	delete(a.sessions, sessionID)
 }
 
+// GrantSession marks an externally verified session (e.g., OAuth 2.1 bearer token) as authenticated.
+func (a *Authenticator) GrantSession(sessionID string) {
+	if sessionID == "" {
+		return
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.sessions[sessionID] = &SessionAuth{
+		SessionID:     sessionID,
+		Authenticated: true,
+		Role:          a.role,
+	}
+}
+
 func (a *Authenticator) ValidateToken(candidateToken string) bool {
 	a.mu.RLock()
 	defer a.mu.RUnlock()
