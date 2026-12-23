@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"html/template"
 	"io"
+	"log"
 	"net"
 	"net/http"
 	"net/url"
@@ -31,8 +32,11 @@ const (
 type oauthClient struct {
 	ClientID                string   `json:"client_id"`
 	ClientSecret            string   `json:"client_secret,omitempty"`
+	ClientSecretExpiresAt   *int64   `json:"client_secret_expires_at,omitempty"`
 	ClientName              string   `json:"client_name,omitempty"`
 	RedirectURIs            []string `json:"redirect_uris"`
+	GrantTypes              []string `json:"grant_types,omitempty"`
+	ResponseTypes           []string `json:"response_types,omitempty"`
 	TokenEndpointAuthMethod string   `json:"token_endpoint_auth_method,omitempty"`
 	CreatedAt               int64    `json:"client_id_issued_at"`
 }
@@ -252,24 +256,37 @@ func (o *OAuthServer) isAllowedRedirectURI(raw string) error {
 		return errors.New("non-loopback redirect_uri must use https")
 	}
 
-	// Built-in allowlist for Gemini, Claude, ChatGPT, and Google OAuth relays.
+	// Built-in allowlist for Gemini, Google OAuth relays, Claude, ChatGPT, and IDE clients.
+	trustedSuffixes := []string{
+		".google.com",
+		".googleusercontent.com",
+		".googleapis.com",
+		".claude.ai",
+		".anthropic.com",
+		".chatgpt.com",
+		".openai.com",
+		".cursor.sh",
+		".vscode.dev",
+	}
 	trustedExact := []string{
-		"vertexaisearch.cloud.google.com",
-		"oauth-redirect.googleusercontent.com",
-		"gemini.google.com",
+		"google.com",
+		"googleusercontent.com",
 		"claude.ai",
+		"anthropic.com",
 		"chatgpt.com",
-		"chat.openai.com",
-		"platform.openai.com",
+		"openai.com",
+		"cursor.sh",
+		"vscode.dev",
 	}
 	for _, allowed := range trustedExact {
 		if host == allowed {
 			return nil
 		}
 	}
-	if strings.HasSuffix(host, ".googleusercontent.com") &&
-		(strings.HasPrefix(parsed.Path, "/r/") || strings.Contains(parsed.Path, "oauth")) {
-		return nil
+	for _, suffix := range trustedSuffixes {
+		if strings.HasSuffix(host, suffix) && len(host) > len(suffix) {
+			return nil
+		}
 	}
 	for _, extra := range o.extraHosts {
 		if strings.HasPrefix(extra, "*.") {
@@ -363,6 +380,8 @@ func (s *Server) handleOAuthRegister(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		ClientName              string   `json:"client_name"`
 		RedirectURIs            []string `json:"redirect_uris"`
+		GrantTypes              []string `json:"grant_types"`
+		ResponseTypes           []string `json:"response_types"`
 		TokenEndpointAuthMethod string   `json:"token_endpoint_auth_method"`
 	}
 	if err := json.Unmarshal(body, &req); err != nil {
@@ -375,6 +394,7 @@ func (s *Server) handleOAuthRegister(w http.ResponseWriter, r *http.Request) {
 	}
 	for _, uri := range req.RedirectURIs {
 		if err := s.oauthServer.isAllowedRedirectURI(uri); err != nil {
+			log.Printf("[OAuth DCR] rejected client=%q redirect_uri=%q: %v", req.ClientName, uri, err)
 			writeOAuthError(w, http.StatusBadRequest, "invalid_redirect_uri", err.Error())
 			return
 		}
@@ -382,18 +402,31 @@ func (s *Server) handleOAuthRegister(w http.ResponseWriter, r *http.Request) {
 
 	authMethod := strings.TrimSpace(req.TokenEndpointAuthMethod)
 	if authMethod == "" {
-		authMethod = "none"
+		authMethod = "client_secret_basic"
+	}
+	grantTypes := req.GrantTypes
+	if len(grantTypes) == 0 {
+		grantTypes = []string{"authorization_code", "refresh_token"}
+	}
+	responseTypes := req.ResponseTypes
+	if len(responseTypes) == 0 {
+		responseTypes = []string{"code"}
 	}
 	client := &oauthClient{
 		ClientID:                randomOAuthToken("a2m_cli_", 18),
 		ClientName:              strings.TrimSpace(req.ClientName),
 		RedirectURIs:            req.RedirectURIs,
+		GrantTypes:              grantTypes,
+		ResponseTypes:           responseTypes,
 		TokenEndpointAuthMethod: authMethod,
 		CreatedAt:               time.Now().Unix(),
 	}
 	if authMethod != "none" {
+		zero := int64(0)
 		client.ClientSecret = randomOAuthToken("a2m_sec_", 24)
+		client.ClientSecretExpiresAt = &zero
 	}
+	log.Printf("[OAuth DCR] registered client_id=%s name=%q uris=%d auth=%s", client.ClientID, client.ClientName, len(client.RedirectURIs), client.TokenEndpointAuthMethod)
 
 	s.oauthServer.mu.Lock()
 	s.oauthServer.clients[client.ClientID] = client
@@ -495,17 +528,19 @@ func (s *Server) handleOAuthAuthorize(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Forbidden redirect_uri: "+err.Error(), http.StatusBadRequest)
 		return
 	}
-	if codeChallenge == "" || !strings.EqualFold(challengeMethod, "S256") {
-		http.Error(w, "PKCE S256 code_challenge is required", http.StatusBadRequest)
+	if codeChallenge != "" && !strings.EqualFold(challengeMethod, "S256") {
+		http.Error(w, "Unsupported code_challenge_method; expected S256", http.StatusBadRequest)
 		return
 	}
 
 	clientName := clientID
+	isConfidential := false
 	s.oauthServer.mu.RLock()
 	if registered, ok := s.oauthServer.clients[clientID]; ok && registered != nil {
 		if registered.ClientName != "" {
 			clientName = registered.ClientName
 		}
+		isConfidential = registered.ClientSecret != ""
 		matched := false
 		for _, allowed := range registered.RedirectURIs {
 			if allowed == redirectURI {
@@ -520,6 +555,11 @@ func (s *Server) handleOAuthAuthorize(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	s.oauthServer.mu.RUnlock()
+
+	if codeChallenge == "" && !isConfidential {
+		http.Error(w, "PKCE S256 code_challenge is required for public clients", http.StatusBadRequest)
+		return
+	}
 
 	parsedRedirect, _ := url.Parse(redirectURI)
 	renderForm := func(errMsg string) {
@@ -603,8 +643,8 @@ func (s *Server) handleOAuthToken(w http.ResponseWriter, r *http.Request) {
 		code := params["code"]
 		redirectURI := params["redirect_uri"]
 		codeVerifier := params["code_verifier"]
-		if code == "" || codeVerifier == "" {
-			writeOAuthError(w, http.StatusBadRequest, "invalid_request", "code and code_verifier are required")
+		if code == "" {
+			writeOAuthError(w, http.StatusBadRequest, "invalid_request", "code is required")
 			return
 		}
 
@@ -634,9 +674,11 @@ func (s *Server) handleOAuthToken(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 		}
-		if !verifyPKCES256(codeVerifier, record.CodeChallenge) {
-			writeOAuthError(w, http.StatusBadRequest, "invalid_grant", "PKCE verification failed")
-			return
+		if record.CodeChallenge != "" {
+			if codeVerifier == "" || !verifyPKCES256(codeVerifier, record.CodeChallenge) {
+				writeOAuthError(w, http.StatusBadRequest, "invalid_grant", "PKCE verification failed")
+				return
+			}
 		}
 
 		tok := s.oauthServer.issueTokenPair(record.ClientID, record.Scope)

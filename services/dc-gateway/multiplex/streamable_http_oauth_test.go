@@ -108,7 +108,7 @@ func TestGeminiOAuthAndStreamableMCPFlow(t *testing.T) {
 		t.Fatalf("expected 400 for untrusted redirect_uri, got %d", badDCRRec.Code)
 	}
 
-	dcrBody := `{"client_name":"Google Gemini","redirect_uris":["` + geminiRedirect + `"],"token_endpoint_auth_method":"none"}`
+	dcrBody := `{"client_name":"Google Gemini","redirect_uris":["` + geminiRedirect + `","https://oauth-redirect.googleusercontent.com/r/user_bound_custom-mcp-0f2d7ccaeef45ef7c367ec42","https://oauth-redirect-sandbox.googleusercontent.com/r/test","https://assistant.google.com/oauth/callback"],"token_endpoint_auth_method":"none"}`
 	dcrReq := httptest.NewRequest(http.MethodPost, "/oauth/register", strings.NewReader(dcrBody))
 	dcrReq.Host = publicHost
 	dcrRec := httptest.NewRecorder()
