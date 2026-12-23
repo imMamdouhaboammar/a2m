@@ -24,7 +24,7 @@ import (
 
 // AppVersion reports the version compiled into the running gateway process.
 // Official builds inject VERSION via -ldflags; tests use the matching default.
-var AppVersion = "2.1.1"
+var AppVersion = "2.1.2"
 
 type sseSession struct {
 	id     string

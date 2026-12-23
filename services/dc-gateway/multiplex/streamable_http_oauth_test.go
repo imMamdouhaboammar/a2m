@@ -145,6 +145,9 @@ func TestGeminiOAuthAndStreamableMCPFlow(t *testing.T) {
 	if badAuthRec.Code != http.StatusOK || !strings.Contains(badAuthRec.Body.String(), "Invalid pairing code") {
 		t.Fatalf("expected invalid pairing code page, got status %d", badAuthRec.Code)
 	}
+	if csp := badAuthRec.Header().Get("Content-Security-Policy"); !strings.Contains(csp, "form-action 'self' https:") {
+		t.Fatalf("expected CSP form-action to allow https redirects for Chromium, got %q", csp)
+	}
 
 	form.Set("passcode", "TEST-PAIR-CODE-9999")
 	goodAuthReq := httptest.NewRequest(http.MethodPost, "/oauth/authorize", strings.NewReader(form.Encode()))
