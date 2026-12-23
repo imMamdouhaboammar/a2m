@@ -133,6 +133,10 @@ func (p *graphProxy) Close() {
 }
 
 func (p *graphProxy) listTools() ([]ToolDefinition, error) {
+	return p.listToolsWithTimeout(8 * time.Second)
+}
+
+func (p *graphProxy) listToolsWithTimeout(timeout time.Duration) ([]ToolDefinition, error) {
 	var all []ToolDefinition
 	seenCursors := map[string]bool{}
 	cursor := ""
@@ -141,7 +145,7 @@ func (p *graphProxy) listTools() ([]ToolDefinition, error) {
 		if cursor != "" {
 			params["cursor"] = cursor
 		}
-		raw, err := p.callRaw("tools/list", params, 8*time.Second)
+		raw, err := p.callRaw("tools/list", params, timeout)
 		if err != nil {
 			return nil, err
 		}
@@ -279,14 +283,24 @@ func (r *Registry) Close() {
 			r.graphProcess.Close()
 		}
 		r.graphMu.Unlock()
-		for _, provider := range r.externalProcesses {
+		r.mu.Lock()
+		r.closed = true
+		extProcs := r.externalProcesses
+		r.externalProcesses = nil
+		r.mu.Unlock()
+		for _, provider := range extProcs {
 			provider.Close()
+		}
+		if r.persistentShells != nil {
+			r.persistentShells.CloseAll()
 		}
 		r.closeXerj()
 	}
 }
 
 func (r *Registry) codeGraphToolCount() int {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
 	n := 0
 	for _, def := range r.tools {
 		if strings.HasPrefix(def.Name, "crg_") {

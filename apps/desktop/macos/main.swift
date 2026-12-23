@@ -13,6 +13,13 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNavigati
     let gatewayPort: Int = {
         let configured = ProcessInfo.processInfo.environment["A2M_GATEWAY_PORT"] ?? ""
         if let value = Int(configured), (1024...65535).contains(value) { return value }
+        let configURL = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".a2m/config.json")
+        if let data = try? Data(contentsOf: configURL),
+           let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+           let port = json["gatewayPort"] as? Int,
+           (1024...65535).contains(port) {
+            return port
+        }
         return 8765
     }()
 
@@ -89,8 +96,11 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNavigati
 
         let semaphore = DispatchSemaphore(value: 0)
         var isRunning = false
-        let task = URLSession.shared.dataTask(with: request) { _, response, _ in
-            if let httpResp = response as? HTTPURLResponse, httpResp.statusCode == 200 {
+        let task = URLSession.shared.dataTask(with: request) { data, response, _ in
+            if let httpResp = response as? HTTPURLResponse, httpResp.statusCode == 200,
+               let data = data,
+               let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+               json["appVersion"] != nil {
                 isRunning = true
             }
             semaphore.signal()
@@ -99,7 +109,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNavigati
         _ = semaphore.wait(timeout: .now() + 0.6)
 
         if isRunning {
-            print("[A2M Controller] Gateway already running on port 8765")
+            print("[A2M Controller] Gateway already running on port \(gatewayPort)")
             return
         }
 

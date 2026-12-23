@@ -2,6 +2,7 @@ package multiplex
 
 import (
 	"bytes"
+	"encoding/json"
 	"fmt"
 	"os"
 	"os/exec"
@@ -226,6 +227,17 @@ func readKeyFromNamedDotEnv(filename, keyName string) string {
 	if exe, err := os.Executable(); err == nil {
 		candidates = append(candidates, filepath.Join(filepath.Dir(exe), filename))
 		candidates = append(candidates, filepath.Join(filepath.Dir(exe), "..", "Resources", filename))
+	}
+	if home, err := os.UserHomeDir(); err == nil && home != "" {
+		candidates = append(candidates, filepath.Join(home, ".a2m", filename))
+		if cfgData, err := os.ReadFile(filepath.Join(home, ".a2m", "config.json")); err == nil {
+			var cfg struct {
+				CapabilityWorkspace string `json:"capabilityWorkspace"`
+			}
+			if json.Unmarshal(cfgData, &cfg) == nil && strings.TrimSpace(cfg.CapabilityWorkspace) != "" {
+				candidates = append(candidates, filepath.Join(strings.TrimSpace(cfg.CapabilityWorkspace), filename))
+			}
+		}
 	}
 	for _, path := range candidates {
 		data, err := os.ReadFile(path)

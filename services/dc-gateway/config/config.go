@@ -18,6 +18,7 @@ type ServerConfig struct {
 	FileReadLineLimit    int      `json:"fileReadLineLimit"`
 	MaxSearchResults     int      `json:"maxSearchResults"`
 	Shell                string   `json:"shell"`
+	GatewayPort          int      `json:"gatewayPort,omitempty"`
 }
 
 type ConfigManager struct {

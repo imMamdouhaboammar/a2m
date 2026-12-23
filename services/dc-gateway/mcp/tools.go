@@ -1,6 +1,7 @@
 package mcp
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -10,10 +11,13 @@ import (
 	"sync"
 	"time"
 
+	"github.com/imMamdouhaboammar/a2m/services/dc-gateway/approval"
 	"github.com/imMamdouhaboammar/a2m/services/dc-gateway/auth"
 	"github.com/imMamdouhaboammar/a2m/services/dc-gateway/config"
+	"github.com/imMamdouhaboammar/a2m/services/dc-gateway/hooks"
 	"github.com/imMamdouhaboammar/a2m/services/dc-gateway/ipc"
 	"github.com/imMamdouhaboammar/a2m/services/dc-gateway/process"
+	"github.com/imMamdouhaboammar/a2m/services/dc-gateway/session"
 )
 
 type ToolHandler func(args json.RawMessage) (ToolCallResult, error)
@@ -38,9 +42,18 @@ type Registry struct {
 	externalProcesses []*graphProxy
 	externalActive    map[string]int
 	externalApproved  map[string]bool
+	closed            bool
 	xerjProcess       *graphProxy
 	xerjExecutable    string
 	xerjMu            sync.Mutex
+	persistentShells  *process.PersistentShellManager
+	sessionStore      *session.Store
+	bm25Index         *BM25Index
+	bm25Built         bool
+	hookEngine        *hooks.Engine
+	approvalBroker    *approval.Broker
+	oauthBroker       *OAuthBroker
+	activeSessions    map[string]string
 }
 
 func NewRegistry(
@@ -52,29 +65,67 @@ func NewRegistry(
 	if authMgr == nil {
 		authMgr = auth.NewAuthenticator("", auth.RoleAdmin, false)
 	}
+	sessStore, _ := session.NewStore("")
+	appBroker, _ := approval.NewBroker(os.Getenv("A2M_APPROVALS_DIR"))
+	oauthBroker, _ := NewOAuthBroker(os.Getenv("A2M_AUTH_DIR"))
 	r := &Registry{
-		handlers:        make(map[string]ToolHandler),
-		sessionHandlers: make(map[string]SessionToolHandler),
-		supervisor:      sup,
-		fsClient:        fsClient,
-		configMgr:       cfgMgr,
-		auth:            authMgr,
-		startTime:       time.Now(),
-		callCounts:      make(map[string]int),
-		recentCalls:     make([]map[string]interface{}, 0, 100),
+		handlers:         make(map[string]ToolHandler),
+		sessionHandlers:  make(map[string]SessionToolHandler),
+		supervisor:       sup,
+		fsClient:         fsClient,
+		configMgr:        cfgMgr,
+		auth:             authMgr,
+		startTime:        time.Now(),
+		callCounts:       make(map[string]int),
+		recentCalls:      make([]map[string]interface{}, 0, 100),
+		externalActive:   make(map[string]int),
+		externalApproved: make(map[string]bool),
+		persistentShells: process.NewPersistentShellManager(sup),
+		sessionStore:     sessStore,
+		bm25Index:        NewBM25Index(),
+		approvalBroker:   appBroker,
+		oauthBroker:      oauthBroker,
+		activeSessions:   make(map[string]string),
 	}
+	r.hookEngine = hooks.NewEngine(r.capabilityWorkspace())
 
 	r.registerAll()
 	r.registerCapabilities()
 	r.registerCLIBridge()
 	r.registerCodeReviewGraph()
 	r.registerXerj()
-	r.registerExternalMCP()
+	r.registerTwentyFirstDriver()
+	r.registerAgenticPlane()
+	go r.registerExternalMCP()
 	return r
 }
 
+func (r *Registry) SessionStore() *session.Store {
+	return r.sessionStore
+}
+
+func (r *Registry) ApprovalBroker() *approval.Broker {
+	return r.approvalBroker
+}
+
+func (r *Registry) HookEngine() *hooks.Engine {
+	return r.hookEngine
+}
+
+func (r *Registry) BM25Index() *BM25Index {
+	return r.ensureBM25Index()
+}
+
+func (r *Registry) PersistentShells() *process.PersistentShellManager {
+	return r.persistentShells
+}
+
 func (r *Registry) ListTools() []ToolDefinition {
-	return r.tools
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	out := make([]ToolDefinition, len(r.tools))
+	copy(out, r.tools)
+	return out
 }
 
 func (r *Registry) Dispatch(name string, args json.RawMessage) ToolCallResult {
@@ -102,23 +153,60 @@ func (r *Registry) DispatchWithSession(sessionID string, name string, args json.
 	}
 	r.mu.Unlock()
 
-	if sessHandler, exists := r.sessionHandlers[name]; exists {
-		res, err := sessHandler(sessionID, args)
-		if err != nil {
-			return ErrorResult(err.Error())
-		}
-		return res
-	}
-
+	r.mu.RLock()
+	sessHandler, sessExists := r.sessionHandlers[name]
 	handler, exists := r.handlers[name]
-	if !exists {
+	activeSessID := r.activeSessions[sessionID]
+	r.mu.RUnlock()
+
+	if !sessExists && !exists {
 		return ErrorResult(fmt.Sprintf("Unknown tool: %s", name))
 	}
 
-	res, err := handler(args)
-	if err != nil {
-		return ErrorResult(err.Error())
+	if r.hookEngine != nil && name != "hooks_list" {
+		hookRes := r.hookEngine.PreToolUse(context.Background(), activeSessID, name)
+		if !hookRes.Allowed {
+			reason := hookRes.BlockReason
+			if reason == "" {
+				reason = "denied"
+			}
+			return ErrorResult(fmt.Sprintf("blocked by PreToolUse hook: %s", reason))
+		}
 	}
+
+	var res ToolCallResult
+	var err error
+	if sessExists {
+		res, err = sessHandler(sessionID, args)
+	} else {
+		res, err = handler(args)
+	}
+	if err != nil {
+		res = ErrorResult(err.Error())
+	}
+
+	if r.hookEngine != nil {
+		_ = r.hookEngine.PostToolUse(context.Background(), activeSessID, name)
+	}
+
+	if activeSessID != "" && r.sessionStore != nil && !isSessionMetaReadTool(name) && name != "session_start" {
+		r.recordToolObservation(activeSessID, name, args, res)
+	}
+
+	if activeSessID != "" && r.sessionStore != nil && name != "session_inject" {
+		if msgs, drainErr := r.sessionStore.DrainInjectedMessages(activeSessID); drainErr == nil && len(msgs) > 0 {
+			note := "\n\n[A2M Human Injection]\n" + strings.Join(msgs, "\n---\n")
+			if len(res.Content) > 0 && res.Content[0].Type == "text" {
+				res.Content[0].Text += note
+			} else {
+				res.Content = append(res.Content, ToolContent{
+					Type: "text",
+					Text: strings.TrimPrefix(note, "\n\n"),
+				})
+			}
+		}
+	}
+
 	return res
 }
 
@@ -231,13 +319,35 @@ func (r *Registry) validatePathBoundary(toolName string, args json.RawMessage) e
 }
 
 func (r *Registry) register(def ToolDefinition, handler ToolHandler) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
 	r.tools = append(r.tools, def)
 	r.handlers[def.Name] = handler
 }
 
 func (r *Registry) registerWithSession(def ToolDefinition, handler SessionToolHandler) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
 	r.tools = append(r.tools, def)
 	r.sessionHandlers[def.Name] = handler
+}
+
+func (r *Registry) hasHandler(name string) bool {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return r.handlers != nil && r.handlers[name] != nil
+}
+
+func (r *Registry) externalActiveCount() int {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return len(r.externalActive)
+}
+
+func (r *Registry) isExternalActive(id string) bool {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return r.externalActive[id] > 0
 }
 
 func (r *Registry) registerAll() {
