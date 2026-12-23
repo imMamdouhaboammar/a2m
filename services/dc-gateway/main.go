@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/signal"
 	"strconv"
+	"strings"
 	"syscall"
 
 	"github.com/imMamdouhaboammar/a2m/services/dc-gateway/auth"
@@ -25,6 +26,26 @@ const (
 )
 
 var ServerVersion = multiplex.AppVersion
+
+func getDefaultGatewayPort() int {
+	if raw := strings.TrimSpace(os.Getenv("A2M_GATEWAY_PORT")); raw != "" {
+		if p, err := strconv.Atoi(raw); err == nil && p >= 1024 && p <= 65535 {
+			return p
+		}
+	}
+	cfg := config.NewConfigManager("").GetConfig()
+	if cfg.GatewayPort >= 1024 && cfg.GatewayPort <= 65535 {
+		return cfg.GatewayPort
+	}
+	return 8765
+}
+
+func getGatewayServerURL() string {
+	if raw := strings.TrimSpace(os.Getenv("A2M_GATEWAY_URL")); raw != "" {
+		return strings.TrimRight(raw, "/")
+	}
+	return fmt.Sprintf("http://127.0.0.1:%d", getDefaultGatewayPort())
+}
 
 func getSessionSocketPath() string {
 	if sock := os.Getenv("A2M_SESSION_SOCKET"); sock != "" {
@@ -52,7 +73,7 @@ func main() {
 	if len(os.Args) > 1 {
 		switch os.Args[1] {
 		case "connect":
-			if err := multiplex.RunConnect("http://127.0.0.1:8765"); err != nil {
+			if err := multiplex.RunConnect(getGatewayServerURL()); err != nil {
 				fmt.Fprintf(os.Stderr, "Error: %v\n", err)
 				os.Exit(1)
 			}
@@ -63,14 +84,14 @@ func main() {
 			if len(os.Args) > 2 && os.Args[2] == "--all" {
 				killAll = true
 			}
-			if err := multiplex.RunDisconnect("http://127.0.0.1:8765", killAll); err != nil {
+			if err := multiplex.RunDisconnect(getGatewayServerURL(), killAll); err != nil {
 				fmt.Fprintf(os.Stderr, "Error: %v\n", err)
 				os.Exit(1)
 			}
 			return
 
 		case "status":
-			if err := multiplex.RunStatus("http://127.0.0.1:8765"); err != nil {
+			if err := multiplex.RunStatus(getGatewayServerURL()); err != nil {
 				fmt.Fprintf(os.Stderr, "Error: %v\n", err)
 				os.Exit(1)
 			}
@@ -129,7 +150,7 @@ func main() {
 		case "server":
 			serverFs := flag.NewFlagSet("server", flag.ExitOnError)
 			host := serverFs.String("host", "127.0.0.1", "HTTP / SSE bind address (default: 127.0.0.1 loopback)")
-			port := serverFs.Int("port", 8765, "HTTP / SSE port")
+			port := serverFs.Int("port", getDefaultGatewayPort(), "HTTP / SSE port")
 			sessionSocket := serverFs.String("session-socket", "", "Local process-monitor socket (isolates test instances)")
 			serverToken := serverFs.String("token", "", "Pre-shared authorization token")
 			serverRole := serverFs.String("role", "admin", "Role level: admin, workspace, read_only")
@@ -260,7 +281,7 @@ func handleRequest(req *mcp.Request, registry *mcp.Registry, authMgr *auth.Authe
 			authMgr.Authenticate(candidateToken)
 		}
 
-		instructions := "A2M (Agent to Machine) provides high-performance tools for terminal execution, fast search, and surgical file editing under user control."
+		instructions := "A2M (Agent to Machine) provides high-performance tools for terminal execution, fast search, surgical file editing, and curated capability drivers (including ui_21st for 21st.dev UI discovery/generation/CLI, capabilities_list, and skills_find) under user control."
 		if authMgr.IsEnabled() && !authMgr.IsAuthenticated() {
 			instructions += " NOTE: Authentication required. Call 'auth_login' with your DC_AUTH_TOKEN."
 		}

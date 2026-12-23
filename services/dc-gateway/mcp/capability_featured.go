@@ -47,7 +47,7 @@ var capabilitySpecs = []capabilitySpec{
 	{"gbrain", "agent_memory", "Persistent agent memory and knowledge graph.", "Record or retrieve long-lived development context with explicit scope and consent.", "Review data retention and write permissions before storing project information.", []string{"gbrain"}, []string{"gbrain"}, "", ""},
 	{"repowise", "code_intelligence", "Repository change-risk, architecture and dead-code analysis.", "Review impact, structural problems and unused code before a merge.", "Run scoped read-only inspection first and corroborate findings against source.", []string{"repowise"}, []string{"repowise"}, "", ""},
 	{"gsd", "agent_planning", "Get Stuff Done development planning and phase orchestration.", "Structure and execute an approved multi-step engineering plan.", "Check @opengsd/gsd-core installation and documented entrypoint; do not fetch packages implicitly.", []string{"gsd", "gsd-core"}, []string{"gsd"}, "", ""},
-	{"21st", "design", "21st.dev UI component discovery and generation.", "Explore or source reusable web UI component designs.", "Check installed 21st CLI and service authorization before external requests.", []string{"21st"}, []string{"21st"}, "", ""},
+	{"21st", "design", "21st.dev UI component discovery, themes, logos, and AI generation.", "Explore, source, generate, and review web UI components, themes, and video blocks.", "Use ui_21st (unified driver), ext_user_21st__*, or cli_21st_run; call skills_find(query='21st') for 21st playbooks.", []string{"21st"}, []string{"21st"}, "21st-ui-build", "https://21st.dev"},
 	{"ui-master-rig", "design", "Native UI design, WCAG contrast and browser-extension audits.", "Inspect interface visual quality and accessibility compliance.", "Use the installed ui-master-engine executable, not a guessed command name.", []string{"ui-master-engine"}, []string{"ui-master-rig"}, "", ""},
 	{"supabase", "cloud", "Supabase project database, auth, functions and storage management.", "Work on authorized Supabase resources; CLI and hosted MCP are distinct.", "Prefer approved connector/MCP tools; verify project and scope before mutations.", []string{"supabase"}, []string{"supabase"}, "", ""},
 	{"resend", "cloud", "Resend email delivery, domain and sender management.", "Manage authorized email service configurations and outbound email.", "Requires an explicitly approved provider and approval for sending messages.", []string{"resend"}, []string{"resend"}, "", ""},
@@ -114,7 +114,7 @@ func (r *Registry) featuredCapabilities() []featuredCapability {
 		item.Installed = item.Executable != ""
 		if item.Installed {
 			name := cliToolName(item.ID)
-			if r.handlers != nil && r.handlers[name] != nil {
+			if r.hasHandler(name) {
 				item.CLIAvailable = true
 				item.InvocationTool = name
 			}
@@ -125,6 +125,14 @@ func (r *Registry) featuredCapabilities() []featuredCapability {
 		} else if item.ID == "replica-square" {
 			item.WorksWith = []string{"rea"}
 			item.Workflow = []string{"Consume verified REA evidence ledger", "Design and synthesize independent implementation", "Diff functional behavior and audit for proprietary identifiers"}
+		} else if item.ID == "21st" {
+			item.WorksWith = []string{"ui-master-rig", "playwright", "e2e"}
+			item.Workflow = []string{
+				"Discover components, themes, logos, and inspiration via ui_21st (search, get_inspiration, search_logo) or ext_user_21st__*",
+				"Fetch component code and integration guidance via ui_21st (get_component, get_theme) or cli_21st_run (get, add)",
+				"Generate or iterate project-aware UI variants via ui_21st (generate, generation, iterate, take)",
+				"Review UI quality and accessibility via ui_21st (review) and ui-master-rig",
+			}
 		}
 		for _, skill := range skills {
 			if skill.Name == spec.skillName && spec.skillName != "" {
@@ -138,7 +146,7 @@ func (r *Registry) featuredCapabilities() []featuredCapability {
 					continue
 				}
 				item.MCPConfigured = true
-				if r.externalActive[provider.Source+":"+provider.Name] > 0 {
+				if r.isExternalActive(provider.Source + ":" + provider.Name) {
 					item.MCPAvailable = true
 				}
 			}

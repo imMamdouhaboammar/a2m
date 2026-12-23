@@ -23,7 +23,7 @@ import (
 
 // AppVersion reports the version compiled into the running gateway process.
 // Official builds inject VERSION via -ldflags; tests use the matching default.
-var AppVersion = "1.3.3"
+var AppVersion = "2.0.0"
 
 type sseSession struct {
 	id     string
@@ -58,6 +58,8 @@ func NewServer(registry *mcp.Registry, supervisor *process.Supervisor, hub *Mult
 		tunnelState:  "Disconnected",
 		tunnelState2: "Disconnected",
 	}
+
+	s.attachApprovalBroadcaster()
 
 	// Check if tunnel-client daemons are already active on ports 8080 and 8081
 	go s.probeInitialTunnelState()
@@ -208,6 +210,7 @@ func (s *Server) Start(addr string) error {
 	mux.HandleFunc("/api/output", s.securityMiddleware(s.handleProcessOutput, http.MethodGet))
 	mux.HandleFunc("/api/status", s.securityMiddleware(s.handleStatus, http.MethodGet))
 	mux.HandleFunc("/api/capabilities", s.securityMiddleware(s.handleCapabilities, http.MethodGet))
+	s.registerAgenticRoutes(mux)
 	mux.HandleFunc("/api/tunnel-activity", s.securityMiddleware(s.handleTunnelActivity, http.MethodGet))
 	mux.HandleFunc("/api/connect", s.requireAuthMiddleware(s.handleConnect, http.MethodPost))
 	mux.HandleFunc("/api/disconnect", s.requireAuthMiddleware(s.handleDisconnect, http.MethodPost))
@@ -332,7 +335,7 @@ func (s *Server) handleMessage(w http.ResponseWriter, r *http.Request) {
 					Name:    "io.github.a2m/a2m-mcp",
 					Version: AppVersion,
 				},
-				Instructions: "A2M (Agent to Machine) Multi-Party Server provides terminal execution, fast search, and surgical file editing under user control.",
+				Instructions: "A2M (Agent to Machine) Multi-Party Server provides terminal execution, fast search, surgical file editing, and curated capability drivers (including ui_21st for 21st.dev UI discovery/generation/CLI, capabilities_list, and skills_find) under user control.",
 			},
 		}
 

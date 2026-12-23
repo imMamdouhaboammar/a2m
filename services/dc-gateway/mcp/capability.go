@@ -42,6 +42,7 @@ func capabilitySkillRoots(workspace string) []string {
 	}
 	roots := []string{
 		filepath.Join(home, ".agents", "skills"),
+		filepath.Join(home, ".gemini", "config", "skills"),
 		filepath.Join(home, ".codex", "skills"),
 		filepath.Join(home, ".claude", "skills"),
 	}
@@ -315,7 +316,7 @@ func (r *Registry) registerCapabilities() {
 			"featured_capabilities": r.featuredCapabilities(),
 			"capability_selection":  "AI client selects tools using natural-language understanding; A2M reports capabilities and enforces approval, without synonym/intent rules",
 			"local_skills":          map[string]interface{}{"count": len(discoverSkills(r.capabilityWorkspace())), "status": "discoverable_on_demand", "execution": "not_auto_enabled"},
-			"external_mcp":          map[string]interface{}{"count": len(listDiscoveredMCPServers(r.capabilityWorkspace())), "active_tools": len(r.externalToolNames()), "active_servers": len(r.externalActive), "status": "opt_in_only", "credentials": "not_exposed"},
+			"external_mcp":          map[string]interface{}{"count": len(listDiscoveredMCPServers(r.capabilityWorkspace())), "active_tools": len(r.externalToolNames()), "active_servers": r.externalActiveCount(), "status": "opt_in_only", "credentials": "not_exposed"},
 			"code_review_graph":     map[string]interface{}{"installed": crgExists == nil || r.codeGraphToolCount() > 0, "workspace_configured": defaultRoot != "", "approved_repository_count": approvedCount, "native_tools": r.codeGraphToolCount()},
 			"xerj": map[string]interface{}{
 				"installed":      findXerjExecutable() != "",

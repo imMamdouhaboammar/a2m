@@ -272,6 +272,8 @@ func (r *Registry) closeXerj() {
 }
 
 func (r *Registry) xerjToolCount() int {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
 	n := 0
 	for _, def := range r.tools {
 		if strings.HasPrefix(def.Name, "xerj_") {

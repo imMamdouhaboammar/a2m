@@ -140,11 +140,12 @@ func safeExternalEnvironment(in map[string]string) []string {
 	// Never inherit arbitrary gateway or desktop environment variables, even
 	// names that do not look like secrets (for example SSH_AUTH_SOCK).
 	env := make([]string, 0, len(in)+12)
-	for _, key := range []string{"PATH", "HOME", "TMPDIR", "USER", "LANG", "LC_ALL", "SHELL"} {
+	for _, key := range []string{"HOME", "TMPDIR", "USER", "LANG", "LC_ALL", "SHELL"} {
 		if value, found := os.LookupEnv(key); found {
 			env = append(env, key+"="+value)
 		}
 	}
+	env = append(env, "PATH="+augmentedSafePATH(os.Getenv("PATH")))
 	// A provider only receives its explicitly configured credential values,
 	// never the gateway/tunnel's own control-plane credentials by inheritance.
 	keys := make([]string, 0, len(in))
@@ -161,6 +162,30 @@ func safeExternalEnvironment(in map[string]string) []string {
 		env = append(env, key+"="+in[key])
 	}
 	return env
+}
+
+func augmentedSafePATH(current string) string {
+	var entries []string
+	seen := make(map[string]bool)
+	add := func(dir string) {
+		if dir == "" || seen[dir] {
+			return
+		}
+		seen[dir] = true
+		entries = append(entries, dir)
+	}
+	for _, part := range filepath.SplitList(current) {
+		add(part)
+	}
+	if home, err := os.UserHomeDir(); err == nil && home != "" {
+		add(filepath.Join(home, ".bun", "bin"))
+		add(filepath.Join(home, ".local", "bin"))
+	}
+	add("/opt/homebrew/bin")
+	add("/usr/local/bin")
+	add("/usr/bin")
+	add("/bin")
+	return strings.Join(entries, string(os.PathListSeparator))
 }
 
 func externalServerID(name, source string) string {
@@ -202,8 +227,7 @@ func (r *Registry) registerExternalMCP() {
 	if workspace == "" {
 		return
 	}
-	r.externalActive = make(map[string]int)
-	r.externalApproved = make(map[string]bool)
+	approved := make(map[string]bool)
 	seen := make(map[string]bool)
 	var slots []externalProviderSlot
 	for _, approval := range loadExternalApprovals() {
@@ -212,7 +236,7 @@ func (r *Registry) registerExternalMCP() {
 			continue
 		}
 		seen[id] = true
-		r.externalApproved[id] = true
+		approved[id] = true
 		selected := make(map[string]bool)
 		selectedAll := false
 		for _, name := range approval.Tools {
@@ -233,8 +257,19 @@ func (r *Registry) registerExternalMCP() {
 		}
 		slots = append(slots, externalProviderSlot{approval: approval, id: id, launch: launch, selected: selected, selectedAll: selectedAll})
 	}
+	r.mu.Lock()
+	if r.closed {
+		r.mu.Unlock()
+		return
+	}
+	if r.externalActive == nil {
+		r.externalActive = make(map[string]int)
+	}
+	r.externalApproved = approved
+	r.mu.Unlock()
+
 	var wg sync.WaitGroup
-	semaphore := make(chan struct{}, 4)
+	semaphore := make(chan struct{}, 16)
 	for i := range slots {
 		wg.Add(1)
 		go func(i int) {
@@ -254,7 +289,7 @@ func (r *Registry) registerExternalMCP() {
 				if err != nil {
 					return
 				}
-				upstream, err := proxy.listTools()
+				upstream, err := proxy.listToolsWithTimeout(4 * time.Second)
 				if err != nil {
 					proxy.Close()
 					return
@@ -277,6 +312,17 @@ func (r *Registry) registerExternalMCP() {
 		}(i)
 	}
 	wg.Wait()
+
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.closed {
+		for i := range slots {
+			if slots[i].local != nil {
+				slots[i].local.Close()
+			}
+		}
+		return
+	}
 	for i := range slots {
 		slot := &slots[i]
 		if slot.call == nil {
@@ -298,9 +344,10 @@ func (r *Registry) registerExternalMCP() {
 			definition.Description = fmt.Sprintf("Operator-approved MCP (%s, %s): %s", slot.approval.Name, slot.approval.Source, definition.Description)
 			call := slot.call
 			upstreamName := original
-			r.register(definition, func(args json.RawMessage) (ToolCallResult, error) {
+			r.tools = append(r.tools, definition)
+			r.handlers[definition.Name] = func(args json.RawMessage) (ToolCallResult, error) {
 				return call(upstreamName, args)
-			})
+			}
 			count++
 		}
 		if count == 0 {
@@ -339,6 +386,8 @@ func (p *graphProxy) callExternalTool(name string, raw json.RawMessage) (ToolCal
 }
 
 func (r *Registry) externalToolNames() []string {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
 	names := make([]string, 0)
 	for _, def := range r.tools {
 		if strings.HasPrefix(def.Name, "ext_") {
@@ -350,6 +399,8 @@ func (r *Registry) externalToolNames() []string {
 
 func (r *Registry) externalServerStatus() []discoveredServer {
 	servers := listDiscoveredMCPServers(r.capabilityWorkspace())
+	r.mu.RLock()
+	defer r.mu.RUnlock()
 	for i := range servers {
 		id := externalServerID(servers[i].Name, servers[i].Source)
 		if r.externalActive[id] > 0 {
